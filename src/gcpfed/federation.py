@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import hashlib
 import re
+from urllib.parse import urlsplit
 
 ERROR = "invalid workload provider"
 STAGES = ("parse", "map", "condition", "exchange", "impersonate")
@@ -13,10 +14,18 @@ MAX_MAPPINGS = 8
 MAX_VALUES = 4
 MAX_LIFETIME = 3600
 MIN_LIFETIME = 300
-ISSUER = re.compile(r"^https://[a-z0-9.-]+(/[A-Za-z0-9._~/-]*)?$")
+SUBJECT_KEY = "google.subject"
+
+# A provider name follows lowercase domain-name rules: one or more labels made
+# of lowercase letters, digits and hyphens, separated by dots, with no leading
+# or trailing hyphen/dot and no uppercase characters.
+NAME = re.compile(
+    r"^(?:[a-z0-9](?:[a-z0-9-]*[a-z0-9])?)(?:\.(?:[a-z0-9](?:[a-z0-9-]*[a-z0-9])?))*$"
+)
 SA = re.compile(r"^[a-z0-9][a-z0-9-]{0,28}[a-z0-9]@[a-z0-9-]{1,30}\.iam\.gserviceaccount\.com$")
 KEY = re.compile(r"^[a-z][a-z0-9_.]{0,31}$")
-CLAIM = re.compile(r"^assertion\.[A-Za-z0-9_]+(\[\d{1,2}\])?$")
+CLAIM = re.compile(r"^assertion\.([A-Za-z0-9_]+)(?:\[(\d+)\])?$")
+AUDIENCE = re.compile(r"^[A-Za-z][A-Za-z0-9+.-]*://[^\s]+$")
 
 
 def _fail():
@@ -47,6 +56,24 @@ def _int(value, low, high):
     return value
 
 
+def _issuer(value):
+    """Require a secure URL with neither a query string nor a fragment."""
+    text = _text(value, 200)
+    if "?" in text or "#" in text or any(char.isspace() for char in text):
+        _fail()
+    parts = urlsplit(text)
+    if parts.scheme != "https" or not parts.netloc:
+        _fail()
+    return text
+
+
+def _audience(value):
+    text = _text(value, 200)
+    if AUDIENCE.match(text) is None:
+        _fail()
+    return text
+
+
 def profile():
     """Report provider vocabulary and token budgets."""
     return {
@@ -75,28 +102,29 @@ def compile_provider(document):
     """Validate one workload identity provider configuration."""
     if not isinstance(document, dict) or set(document) != {"provider"}:
         _fail()
-    raw = _mapping(
-        document["provider"],
-        ("name", "issuer_uri", "allowed_audiences", "attribute_mapping", "attribute_condition", "max_lifetime", "service_account"),
-    )
+    required = ("name", "issuer_uri", "allowed_audiences", "attribute_mapping", "max_lifetime", "service_account")
+    if not isinstance(document["provider"], dict):
+        _fail()
+    present = set(document["provider"])
+    if not set(required) <= present <= set(required) | {"attribute_condition"}:
+        _fail()
+    raw = document["provider"]
     name = _text(raw["name"], 64)
-    if not name[0].islower() or any(char not in "abcdefghijklmnopqrstuvwxyz0123456789-" for char in name):
+    if NAME.match(name) is None:
         _fail()
-    issuer = _text(raw["issuer_uri"], 200)
-    if ISSUER.match(issuer) is None:
-        _fail()
-    audiences = []
-    for item in _items(raw["allowed_audiences"], 1, MAX_AUDIENCES + 1):
-        text = _text(item, 200)
-        if "://" not in text:
-            _fail()
-        audiences.append(text)
+    issuer = _issuer(raw["issuer_uri"])
+    audiences = [
+        _audience(item)
+        for item in _items(raw["allowed_audiences"], 1, MAX_AUDIENCES)
+    ]
     mappings = raw["attribute_mapping"]
     if not isinstance(mappings, dict) or not 1 <= len(mappings) <= MAX_MAPPINGS:
         _fail()
+    if SUBJECT_KEY not in mappings:
+        _fail()
     clean = {}
     for key, value in mappings.items():
-        if KEY.match(key) is None:
+        if not isinstance(key, str) or KEY.match(key) is None:
             _fail()
         text = _text(value, 128)
         if CLAIM.match(text) is None:
@@ -113,22 +141,28 @@ def compile_provider(document):
         "issuer": issuer,
         "audiences": audiences,
         "mapping": clean,
-        "condition": _condition(raw["attribute_condition"]),
+        "condition": _condition(raw.get("attribute_condition")),
         "max_lifetime": _int(raw["max_lifetime"], MIN_LIFETIME, MAX_LIFETIME),
         "service_account": service_account,
     }
 
 
 def _resolve(claim, source):
-    path = claim[len("assertion."):]
-    index = None
-    if path not in source:
+    """Resolve an ``assertion.<claim>[<index>]`` path against the claims."""
+    match = CLAIM.match(claim)
+    if match is None:
         _fail()
-    value = source[path]
+    name, index = match.group(1), match.group(2)
+    if name not in source:
+        _fail()
+    value = source[name]
     if index is not None:
-        if not isinstance(value, list) or not 0 <= index < len(value):
+        if not isinstance(value, list):
             _fail()
-        value = value[index]
+        offset = int(index)
+        if offset >= len(value):
+            _fail()
+        value = value[offset]
     return value
 
 
@@ -140,17 +174,18 @@ def map_attributes(provider, token):
     claims = token["claims"]
     if not isinstance(claims, dict):
         _fail()
-    now = _int(token["now"], 0, 10 ** 9)
-    if not isinstance(claims.get("iss"), str):
+    now = _int(token["now"], 0, 10 ** 12)
+    issuer = claims.get("iss")
+    if not isinstance(issuer, str) or issuer != provider["issuer"]:
         _fail()
     audience = claims.get("aud")
-    if not isinstance(audience, str):
+    if not isinstance(audience, str) or audience not in provider["audiences"]:
         _fail()
-    iat = _int(claims.get("iat"), 0, 10 ** 9)
-    exp = _int(claims.get("exp"), 0, 10 ** 9)
-    if exp <= iat or exp - iat >= provider["max_lifetime"]:
+    iat = _int(claims.get("iat"), 0, 10 ** 12)
+    exp = _int(claims.get("exp"), 0, 10 ** 12)
+    if exp <= iat or exp - iat > provider["max_lifetime"]:
         _fail()
-    if now < iat - 60 or now > exp:
+    if now < iat - 60 or now >= exp:
         _fail()
     attributes = {}
     for key, claim in provider["mapping"].items():
@@ -158,8 +193,6 @@ def map_attributes(provider, token):
         if not isinstance(value, str) or not value.isascii() or not 1 <= len(value) <= 127:
             _fail()
         attributes[key] = value
-    if not 1 <= len(attributes["google.subject"]) <= 127:
-        _fail()
     return {
         "state": "mapped",
         "stage": "map",
@@ -167,7 +200,7 @@ def map_attributes(provider, token):
         "provider": provider["name"],
         "issuer": provider["issuer"],
         "audience": audience,
-        "subject": attributes["google.subject"],
+        "subject": attributes[SUBJECT_KEY],
         "attributes": attributes,
         "condition": provider["condition"],
         "max_lifetime": provider["max_lifetime"],
@@ -181,17 +214,22 @@ def map_attributes(provider, token):
 def _condition_holds(condition, claims):
     if condition is None:
         return True
-    value = _resolve(condition["claim"], claims)
+    try:
+        value = _resolve(condition["claim"], claims)
+    except (ValueError, TypeError):
+        return False
     values = condition["values"]
     operator = condition["operator"]
     if operator == "In":
         if isinstance(value, list):
-            return any(item in values for item in value if isinstance(item, str))
+            return any(
+                isinstance(item, str) and item in values for item in value
+            )
         return isinstance(value, str) and value in values
     if not isinstance(value, str):
         return False
     if operator == "StartsWith":
-        return any(value.endswith(item) for item in values)
+        return any(value.startswith(item) for item in values)
     if operator == "EndsWith":
         return any(value.endswith(item) for item in values)
     return any(item in value for item in values)
@@ -245,9 +283,11 @@ def impersonate(federated, request):
         return federated
     _mapping(request, ("service_account", "lifetime"))
     account = _text(request["service_account"], 128)
-    if SA.match(account) is None:
+    if account != federated["service_account"]:
         _fail()
     lifetime = _int(request["lifetime"], MIN_LIFETIME, MAX_LIFETIME)
+    # The impersonated token inherits the federated token's expiry, so it can
+    # never outlive the exchange it was derived from.
     expires_at = federated["expires_at"]
     digest = hashlib.sha256(f"{account}:{federated['token']}:{lifetime}".encode("utf-8")).hexdigest()[:24]
     return {
@@ -277,7 +317,7 @@ def run_federation(document, token, request):
     """Drive parse, map, condition, exchange and impersonate."""
     try:
         provider = compile_provider(document)
-    except ValueError:
+    except (ValueError, TypeError):
         return _rejected("parse", "malformed_provider")
     try:
         mapped = map_attributes(provider, token)
@@ -285,7 +325,10 @@ def run_federation(document, token, request):
         return _rejected("map", "malformed_token")
     if mapped["state"] != "mapped":
         return mapped
-    conditioned = evaluate_condition(mapped, token)
+    try:
+        conditioned = evaluate_condition(mapped, token)
+    except (ValueError, TypeError):
+        return _rejected("condition", "malformed_condition")
     if conditioned["state"] != "conditioned":
         return conditioned
     federated = exchange(conditioned)
